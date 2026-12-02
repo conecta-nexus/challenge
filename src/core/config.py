@@ -1,5 +1,7 @@
 """Application configuration module using pydantic-settings."""
 
+from typing import Literal
+
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -18,6 +20,8 @@ class Settings(BaseSettings):
         "postgresql+asyncpg://postgres:postgrespassword@postgres:5432/db_challenges"
     )
     db_echo: bool = False
+    db_pool_size: int = 10
+    db_max_overflow: int = 20
     app_env: str = "development"
 
     # JWT Cryptographic & OAuth2 Specifications (ADR-002)
@@ -30,6 +34,7 @@ class Settings(BaseSettings):
         "conecta-nexus-services",
     ]
 
+    storage_provider: Literal["s3", "gcs"] = "s3"
     storage_endpoint: str = "localhost:9000"
     storage_access_key: str = "conectaadmin"
     storage_secret_key: str = "change-this-storage-secret"
@@ -39,6 +44,14 @@ class Settings(BaseSettings):
     storage_pool_max_size: int = 20
     storage_part_size_bytes: int = 10 * 1024 * 1024
     storage_auto_create_bucket: bool = True
+    gcs_signing_service_account: str | None = None
+
+    @field_validator("gcs_signing_service_account", mode="before")
+    @classmethod
+    def normalize_optional_signing_account(cls, value: str | None) -> str | None:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @field_validator("database_url", mode="after")
     @classmethod

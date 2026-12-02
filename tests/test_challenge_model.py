@@ -18,7 +18,7 @@ def test_challenge_inherits_from_base():
 
 
 def test_challenge_columns_existence():
-    """Verify all 14 mandatory columns exist in the challenges table."""
+    """Verify all 15 columns exist in the challenges table."""
     expected_columns = {
         "id",
         "company_id",
@@ -32,12 +32,13 @@ def test_challenge_columns_existence():
         "economic_sector",
         "required_skills",
         "knowledge_areas",
+        "closure_reason",
         "created_at",
         "updated_at",
     }
     actual_columns = set(Challenge.__table__.columns.keys())
     assert actual_columns == expected_columns
-    assert len(actual_columns) == 14
+    assert len(actual_columns) == 15
 
 
 def test_challenge_column_types():

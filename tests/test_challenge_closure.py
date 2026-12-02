@@ -381,3 +381,15 @@ def test_company_portfolio_data_isolation(mock_db_session, auth_company_2):
         mock_get_portfolio.assert_called_once()
         _, kwargs = mock_get_portfolio.call_args
         assert kwargs["company_id"] == COMPANY_ID_2
+
+
+def test_challenge_model_maps_closure_reason_as_database_column():
+    """Ensure Challenge.closure_reason is a persisted SQLAlchemy column (HAL-006)."""
+    assert "closure_reason" in Challenge.__table__.columns
+    col = Challenge.__table__.c.closure_reason
+    assert col.nullable is True
+    sample = create_sample_challenge(
+        status="CLOSED",
+        closure_reason="La convocatoria finalizó correctamente.",
+    )
+    assert sample.closure_reason == "La convocatoria finalizó correctamente."

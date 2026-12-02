@@ -170,3 +170,139 @@ async def test_storage_provider_error_is_translated(
             "challenges/123/attachment.pdf"
         )
 
+
+async def test_gcs_backend_upload_sign_and_delete(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise native GCS StorageClient + StorageService including IAM keyless signing."""
+    from types import SimpleNamespace
+
+    from google.cloud.exceptions import GoogleCloudError, NotFound
+
+    from src.core.config import Settings
+
+    fake_blob = MagicMock()
+    fake_blob.generate_signed_url.return_value = "https://storage.googleapis.com/signed-v4"
+    fake_bucket = MagicMock()
+    fake_bucket.exists.return_value = False
+    fake_bucket.blob.return_value = fake_blob
+
+    class KeylessCreds:
+        service_account_email = "sa-conecta-runner@project.iam.gserviceaccount.com"
+        valid = False
+        token = None
+
+        def refresh(self, _request) -> None:
+            self.valid = True
+            self.token = "ya29.fake-access-token"
+
+    fake_gcs_client = MagicMock()
+    fake_gcs_client.bucket.return_value = fake_bucket
+    fake_gcs_client._credentials = KeylessCreds()
+
+    monkeypatch.setattr("src.core.storage.gcs_storage.Client", lambda: fake_gcs_client)
+
+    cfg = Settings(
+        storage_provider="gcs",
+        storage_bucket="conecta-nexus-dev-challenge-attachments",
+        storage_region="us-central1",
+        storage_auto_create_bucket=False,
+    )
+    client = StorageClient(cfg)
+    assert client.provider == "gcs"
+
+    client.ensure_bucket()
+    fake_gcs_client.create_bucket.assert_called_once_with(
+        bucket_or_name="conecta-nexus-dev-challenge-attachments",
+        location="us-central1",
+    )
+
+    service = StorageService(storage_client=client)
+    payload = BytesIO(b"pdf-bytes")
+    key = await service.upload_file(payload, "/challenges/abc/file.pdf", "application/pdf")
+    assert key == "challenges/abc/file.pdf"
+    assert fake_blob.chunk_size == cfg.storage_part_size_bytes
+    fake_blob.upload_from_file.assert_called_once_with(
+        payload, content_type="application/pdf"
+    )
+
+    signed = await service.generate_signed_url("challenges/abc/file.pdf", 600)
+    assert signed == "https://storage.googleapis.com/signed-v4"
+    fake_blob.generate_signed_url.assert_called_once_with(
+        version="v4",
+        expiration=timedelta(seconds=600),
+        method="GET",
+        service_account_email="sa-conecta-runner@project.iam.gserviceaccount.com",
+        access_token="ya29.fake-access-token",
+    )
+
+    fake_blob.delete.side_effect = NotFound("already removed")
+    assert await service.delete_file("challenges/abc/file.pdf") is True
+
+    fake_blob.upload_from_file.side_effect = GoogleCloudError("gcs outage")
+    with pytest.raises(StorageServiceError, match="Unable to upload object"):
+        await service.upload_file(BytesIO(b"x"), "challenges/abc/file.pdf", "application/pdf")
+
+    client.close()
+    fake_gcs_client.close.assert_called_once()
+
+
+async def test_gcs_cloud_run_credentials_rescoped_for_iam_signing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ensure Compute Engine ADC (devstorage-only token) is rescoped to cloud-platform."""
+    from google.auth.compute_engine.credentials import Credentials as ComputeCredentials
+
+    from src.core.config import Settings
+
+    base_creds = ComputeCredentials(
+        scopes=("https://www.googleapis.com/auth/devstorage.full_control",)
+    )
+    base_creds.token = "ya29.devstorage-only-token"
+
+    rescoped_refresh_calls = 0
+
+    def fake_with_scopes(scopes):
+        assert scopes == ("https://www.googleapis.com/auth/cloud-platform",)
+        scoped = ComputeCredentials(scopes=scopes)
+
+        def fake_refresh(_request) -> None:
+            nonlocal rescoped_refresh_calls
+            rescoped_refresh_calls += 1
+            scoped.token = "ya29.cloud-platform-token"
+            scoped._service_account_email = (
+                "sa-conecta-runner@project.iam.gserviceaccount.com"
+            )
+
+        scoped.refresh = fake_refresh  # type: ignore[method-assign]
+        return scoped
+
+    monkeypatch.setattr(base_creds, "with_scopes", fake_with_scopes)
+
+    fake_blob = MagicMock()
+    fake_blob.generate_signed_url.return_value = "https://storage.googleapis.com/signed-v4"
+    fake_bucket = MagicMock()
+    fake_bucket.blob.return_value = fake_blob
+    fake_gcs_client = MagicMock()
+    fake_gcs_client.bucket.return_value = fake_bucket
+    fake_gcs_client._credentials = base_creds
+
+    monkeypatch.setattr("src.core.storage.gcs_storage.Client", lambda: fake_gcs_client)
+
+    cfg = Settings(
+        storage_provider="gcs",
+        storage_bucket="conecta-nexus-dev-challenge-attachments",
+        storage_region="us-central1",
+        storage_auto_create_bucket=False,
+    )
+    service = StorageService(storage_client=StorageClient(cfg))
+
+    url = await service.generate_signed_url("challenges/abc/spec.pdf", 600)
+    assert url == "https://storage.googleapis.com/signed-v4"
+    assert rescoped_refresh_calls == 1
+    fake_blob.generate_signed_url.assert_called_once_with(
+        version="v4",
+        expiration=timedelta(seconds=600),
+        method="GET",
+        service_account_email="sa-conecta-runner@project.iam.gserviceaccount.com",
+        access_token="ya29.cloud-platform-token",
+    )
+
