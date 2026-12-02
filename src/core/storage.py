@@ -3,8 +3,10 @@
 import asyncio
 from datetime import timedelta
 from functools import lru_cache
+import logging
 from typing import BinaryIO, Literal
 
+from google.auth.credentials import Signing as SigningCredentials
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.cloud import storage as gcs_storage
 from google.cloud.exceptions import NotFound
@@ -13,6 +15,9 @@ from minio import Minio
 from urllib3.util import Retry, Timeout
 
 from src.core.config import Settings, settings
+
+logger = logging.getLogger(__name__)
+_GCS_SIGNING_SCOPES = ("https://www.googleapis.com/auth/cloud-platform",)
 
 
 class StorageClient:
@@ -24,6 +29,7 @@ class StorageClient:
         self._http_client: urllib3.PoolManager | None = None
         self._client: Minio | None = None
         self._gcs_client: gcs_storage.Client | None = None
+        self._gcs_signing_credentials = None
 
         if self._provider == "gcs":
             self._gcs_client = gcs_storage.Client()
@@ -115,17 +121,30 @@ class StorageClient:
             "method": "GET",
         }
         credentials = getattr(self.gcs_client, "_credentials", None)
-        if credentials is not None and not hasattr(credentials, "signer"):
-            # Cloud Run metadata credentials have no local private key and sign via IAM signBlob.
-            if not getattr(credentials, "valid", False) or not getattr(credentials, "token", None):
-                credentials.refresh(GoogleAuthRequest())
+        if credentials is not None and not isinstance(credentials, SigningCredentials):
+            # Storage client ADC defaults to devstorage.* scopes, which Cloud Run's
+            # metadata server honors; IAM signBlob requires cloud-platform or iam scope.
+            signing_creds = self._gcs_signing_credentials
+            if signing_creds is None:
+                signing_creds = (
+                    credentials.with_scopes(_GCS_SIGNING_SCOPES)
+                    if hasattr(credentials, "with_scopes")
+                    else credentials
+                )
+                self._gcs_signing_credentials = signing_creds
+            if not getattr(signing_creds, "valid", False) or not getattr(signing_creds, "token", None):
+                signing_creds.refresh(GoogleAuthRequest())
             signer_email = self._settings.gcs_signing_service_account or getattr(
-                credentials, "service_account_email", None
+                signing_creds, "service_account_email", None
             )
             if signer_email:
                 kwargs["service_account_email"] = signer_email
-                kwargs["access_token"] = credentials.token
-        return blob.generate_signed_url(**kwargs)
+                kwargs["access_token"] = signing_creds.token
+        try:
+            return blob.generate_signed_url(**kwargs)
+        except Exception:
+            logger.exception("Failed to generate GCS signed URL for %s", object_name)
+            raise
 
     def delete_gcs_object(self, object_name: str) -> None:
         """Delete a GCS object idempotently."""

@@ -244,3 +244,65 @@ async def test_gcs_backend_upload_sign_and_delete(monkeypatch: pytest.MonkeyPatc
     client.close()
     fake_gcs_client.close.assert_called_once()
 
+
+async def test_gcs_cloud_run_credentials_rescoped_for_iam_signing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ensure Compute Engine ADC (devstorage-only token) is rescoped to cloud-platform."""
+    from google.auth.compute_engine.credentials import Credentials as ComputeCredentials
+
+    from src.core.config import Settings
+
+    base_creds = ComputeCredentials(
+        scopes=("https://www.googleapis.com/auth/devstorage.full_control",)
+    )
+    base_creds.token = "ya29.devstorage-only-token"
+
+    rescoped_refresh_calls = 0
+
+    def fake_with_scopes(scopes):
+        assert scopes == ("https://www.googleapis.com/auth/cloud-platform",)
+        scoped = ComputeCredentials(scopes=scopes)
+
+        def fake_refresh(_request) -> None:
+            nonlocal rescoped_refresh_calls
+            rescoped_refresh_calls += 1
+            scoped.token = "ya29.cloud-platform-token"
+            scoped._service_account_email = (
+                "sa-conecta-runner@project.iam.gserviceaccount.com"
+            )
+
+        scoped.refresh = fake_refresh  # type: ignore[method-assign]
+        return scoped
+
+    monkeypatch.setattr(base_creds, "with_scopes", fake_with_scopes)
+
+    fake_blob = MagicMock()
+    fake_blob.generate_signed_url.return_value = "https://storage.googleapis.com/signed-v4"
+    fake_bucket = MagicMock()
+    fake_bucket.blob.return_value = fake_blob
+    fake_gcs_client = MagicMock()
+    fake_gcs_client.bucket.return_value = fake_bucket
+    fake_gcs_client._credentials = base_creds
+
+    monkeypatch.setattr("src.core.storage.gcs_storage.Client", lambda: fake_gcs_client)
+
+    cfg = Settings(
+        storage_provider="gcs",
+        storage_bucket="conecta-nexus-dev-challenge-attachments",
+        storage_region="us-central1",
+        storage_auto_create_bucket=False,
+    )
+    service = StorageService(storage_client=StorageClient(cfg))
+
+    url = await service.generate_signed_url("challenges/abc/spec.pdf", 600)
+    assert url == "https://storage.googleapis.com/signed-v4"
+    assert rescoped_refresh_calls == 1
+    fake_blob.generate_signed_url.assert_called_once_with(
+        version="v4",
+        expiration=timedelta(seconds=600),
+        method="GET",
+        service_account_email="sa-conecta-runner@project.iam.gserviceaccount.com",
+        access_token="ya29.cloud-platform-token",
+    )
+
