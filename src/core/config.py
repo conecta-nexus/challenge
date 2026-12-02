@@ -20,6 +20,8 @@ class Settings(BaseSettings):
         "postgresql+asyncpg://postgres:postgrespassword@postgres:5432/db_challenges"
     )
     db_echo: bool = False
+    db_pool_size: int = 10
+    db_max_overflow: int = 20
     app_env: str = "development"
 
     # JWT Cryptographic & OAuth2 Specifications (ADR-002)
